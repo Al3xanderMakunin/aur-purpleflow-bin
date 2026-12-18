@@ -1,0 +1,101 @@
+name: Update AUR package
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [PKGBUILD]
+
+concurrency:
+  group: aur-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: PurpleSchool/purpleflow
+  AUR_PKG: purpleflow-bin
+  # Pinned AUR host key, see https://aur.archlinux.org (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4)
+  AUR_HOST_KEY: aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git openssh pacman-contrib jq
+
+      - uses: actions/checkout@v4
+
+      - name: Prepare build user
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+
+      - name: Bump to latest upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$UPSTREAM/releases/latest")
+          latest=$(jq -r .tag_name <<<"$release")
+          if ! [[ $latest =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Unexpected upstream tag: $latest"
+            exit 1
+          fi
+          current=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          if [ "$(vercmp "$latest" "$current")" -le 0 ]; then
+            echo "Up to date: $current"
+            exit 0
+          fi
+          if ! jq -e --arg n "PurpleFlow-$latest-amd64.deb" '.assets[] | select(.name == $n)' <<<"$release" >/dev/null; then
+            echo "Release $latest has no amd64 .deb yet, retrying on the next run"
+            exit 0
+          fi
+          sed -i -e "s/^pkgver=.*/pkgver=$latest/" -e "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          sudo -u builder updpkgsums
+          echo "Bumped $current -> $latest"
+
+      - name: Build package
+        run: |
+          sudo -u builder makepkg --nodeps --noconfirm
+          sudo -u builder sh -c 'makepkg --printsrcinfo > .SRCINFO'
+
+      - name: Push to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          printf '%s\n' "$AUR_HOST_KEY" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git clone "ssh://aur@aur.archlinux.org/$AUR_PKG.git" /tmp/aur
+          cp PKGBUILD .SRCINFO /tmp/aur/
+          cd /tmp/aur
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR is already up to date"
+            exit 0
+          fi
+          version=$(sed -n 's/^\tpkgver = //p' .SRCINFO)-$(sed -n 's/^\tpkgrel = //p' .SRCINFO)
+          git commit -m "Update to $version"
+          git push origin master
+
+      - name: Commit bump to GitHub
+        run: |
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "chore: update to $(sed -n 's/^pkgver=//p' PKGBUILD)"
+          git push origin HEAD:main
