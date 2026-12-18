@@ -2,7 +2,7 @@
 
 pkgname=purpleflow-bin
 _pkgname=purpleflow
-pkgver=0.16.2
+pkgver=0.17.0
 pkgrel=1
 pkgdesc="Desktop orchestrator that runs Claude Code and Codex through plan, implement, verify and review stages"
 arch=('x86_64')
